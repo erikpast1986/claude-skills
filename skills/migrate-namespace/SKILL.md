@@ -61,8 +61,22 @@ Checklist:
 
 ## Phase 2 — Preparations
 
+### Check if target namespace already exists
+
+Before creating the namespace, check whether it already exists in the cluster:
+
+```bash
+kubectl --context <context_name> get namespace <new_namespace>
+```
+
+- If the output shows the namespace with `STATUS: Active` — it already exists, skip the creation step below and proceed to repo deploy access.
+- If the output is `Error from server (NotFound)` — the namespace does not exist, follow the creation step below.
+
 Checklist:
-- [ ] **PR:** Create new namespace — open PR in infra-k8s-namespaces (https://github.com/easyparkgroup/infra-k8s-namespaces — README explains how), get approvals, merge
+- [ ] **PR (if namespace does not exist):** Create new namespace — open PR in infra-k8s-namespaces (https://github.com/easyparkgroup/infra-k8s-namespaces — README explains how), get approvals, merge. Then verify:
+  ```bash
+  kubectl --context <context_name> get namespace <new_namespace>
+  ```
 - [ ] **PR:** Grant repo deploy access to new namespace — open PR in github-k8s-access (https://github.com/easyparkgroup/github-k8s-access) with **old namespace set as default**, get approvals, merge
 - [ ] Helm values file copied (create a copy of the env values file being migrated — this will be part of the service repo PR in Phase 4)
 - [ ] Sealed secrets resealed for new namespace
