@@ -1,6 +1,6 @@
 ---
 name: migrate-namespace
-version: 1.0.0
+version: 1.1.0
 description: |
   Interactive guided workflow for moving a Helm-managed Kubernetes service between
   namespaces. Walks through all phases: preparations, temporary ingress setup, new
@@ -20,6 +20,10 @@ allowed-tools:
 > **READ THE ENTIRE GUIDE BEFORE STARTING. ALWAYS TEST ON STAGING FIRST. DO NOT DEPLOY UNTIL INSTRUCTED.**
 
 You are guiding the user through migrating a Helm-managed Kubernetes service to a new namespace. Follow each phase in order. Ask for missing values before running commands. Never skip a phase.
+
+> **PR Rule:** Every change to a GitHub repository during this workflow must be made via a Pull Request. Never commit directly to the default branch. Always wait for PR approval before merging and proceeding to the next step.
+
+---
 
 ## Step 0 — Collect required information
 
@@ -50,17 +54,17 @@ kubectl --context <context_name> get namespaces
 
 Checklist:
 - [ ] kubectl installed and context available
-- [ ] Developer permissions added to clusters via infra-eks-rbac (https://github.com/easyparkgroup/infra-eks-rbac/blob/main/values.yaml)
-- [ ] K8S namespace permissions added in `team-<name>.yaml` in infra-teleport under `kubernetes_groups:` (https://github.com/easyparkgroup/infra-teleport/tree/main/user-roles)
+- [ ] **PR:** Add developer permissions to clusters — open PR in infra-eks-rbac (https://github.com/easyparkgroup/infra-eks-rbac/blob/main/values.yaml), get approvals, merge
+- [ ] **PR:** Add K8S namespace permissions in `team-<name>.yaml` in infra-teleport under `kubernetes_groups:` (https://github.com/easyparkgroup/infra-teleport/tree/main/user-roles), get approvals, merge
 
 ---
 
 ## Phase 2 — Preparations
 
 Checklist:
-- [ ] New namespace created via infra-k8s-namespaces (https://github.com/easyparkgroup/infra-k8s-namespaces — README explains how)
-- [ ] Repo deploy access granted to new namespace in github-k8s-access (https://github.com/easyparkgroup/github-k8s-access) with **old namespace set as default**
-- [ ] Helm values file copied (create a copy of the env values file being migrated)
+- [ ] **PR:** Create new namespace — open PR in infra-k8s-namespaces (https://github.com/easyparkgroup/infra-k8s-namespaces — README explains how), get approvals, merge
+- [ ] **PR:** Grant repo deploy access to new namespace — open PR in github-k8s-access (https://github.com/easyparkgroup/github-k8s-access) with **old namespace set as default**, get approvals, merge
+- [ ] Helm values file copied (create a copy of the env values file being migrated — this will be part of the service repo PR in Phase 4)
 - [ ] Sealed secrets resealed for new namespace
 
 ### If app has Aurora database — Copy Aurora Secrets & ConfigMaps
@@ -83,13 +87,13 @@ rm secrets.yaml configmap.yaml
 ### Copy kube-secrets
 
 - Find secret names in `deployment.yaml` under `envFrom/secretRef/secretKeyRef`
-- Copy secrets to new namespace following https://github.com/easyparkgroup/kube-secrets
+- **PR:** Copy secrets to new namespace via PR in kube-secrets repo following https://github.com/easyparkgroup/kube-secrets — get approvals, merge
 - Do **not** delete from old namespace yet
 - Do **not** add Aurora ConfigMaps/Secrets to kube-secrets
 
 ### If app has IAM role
 
-In the **old** values file, add the new namespace service account access, then push and deploy.
+- **PR:** In the service repo, add the new namespace service account access to the **old** values file — open PR, get approvals, merge, then deploy
 
 ---
 
@@ -124,11 +128,15 @@ cloudFront:
 
 After this phase: old namespace serves `<domain>/ping`, new namespace will serve `<domain>/<migration_prefix>/ping`.
 
+These values file changes are part of the Phase 4 PR.
+
 ---
 
 ## Phase 4 — Deploy to new namespace
 
-Add a new GHA deploy job targeting the new namespace. The job should be identical to the existing deploy job with these additions:
+**PR:** In the service repo, open a PR that includes:
+- The new copied values file with temporary ingress configuration (from Phase 3)
+- A new GHA deploy job targeting the new namespace, identical to the existing deploy job with these additions:
 
 ```yaml
 k8sContext: github-actions-<new_namespace>
@@ -138,7 +146,7 @@ patchResources: false         # required for BOTH old and new deploy jobs
 
 > **IMPORTANT:** `patchResources` must be `false` for **both** jobs during migration.
 
-**Push and deploy.**
+Get approvals, merge PR, then deploy.
 
 Confirm both namespaces are running before proceeding.
 
@@ -257,38 +265,34 @@ kubectl apply -f switch-ingresses.yaml
 
 ## Phase 7 — Finish & cleanup
 
-Checklist:
+- [ ] **PR:** Update github-k8s-access — set `<new_namespace>` as **default** for the migrated cluster, get approvals, merge
 
-- [ ] Update github-k8s-access: set `<new_namespace>` as **default** for the migrated cluster
-
-- [ ] Update GHA pipeline and values file:
-  - Delete old values file
-  - Rename new values file to match the old filename
+- [ ] **PR:** In the service repo, open a PR that includes:
+  - Delete old values file, rename new values file to match the old filename
   - Remove `ingresses.cloudFront.namespace` (if CloudFront was used)
   - Remove the temporary new deploy job — keep only the original
   - Set `patchResources: true` for the **first deploy only** (transfers ownership of infra resources)
 
-- [ ] **Deploy**
+  Get approvals, merge, then deploy.
 
 ### If app has Aurora database — Reconfigure Aurora namespace
 
-1. In EasyPark-Cloud (https://github.com/easyparkgroup/EasyPark-Cloud), find `<old_namespace>` in `Business/<awsAccount>/<region>/<auroraCluster>/roles.yaml`
-2. Replace with `<new_namespace>`, open PR, get approvals — **do not merge yet**
-3. Delete Aurora ConfigMap and Secret from new namespace (otherwise GitHub Actions will fail):
+1. **PR:** In EasyPark-Cloud (https://github.com/easyparkgroup/EasyPark-Cloud), find `<old_namespace>` in `Business/<awsAccount>/<region>/<auroraCluster>/roles.yaml`, replace with `<new_namespace>` — open PR, get approvals — **do not merge yet**
+2. Delete Aurora ConfigMap and Secret from new namespace (otherwise GitHub Actions will fail):
    ```bash
    kubectl --context <context_name> --namespace <new_namespace> delete Secret <aurora_secConfMap_name>
    kubectl --context <context_name> --namespace <new_namespace> delete ConfigMap <aurora_secConfMap_name>
    ```
-4. Merge PR and verify GitHub Actions workflow succeeds
+3. Merge PR and verify GitHub Actions workflow succeeds
+
+- [ ] **PR:** Revoke kube-secrets from old namespace via PR in kube-secrets repo (https://github.com/easyparkgroup/kube-secrets), get approvals, merge
 
 - [ ] Uninstall old helm release:
   ```bash
   helm uninstall <old_release_name> -n <old_namespace>
   ```
 
-- [ ] Revoke kube-secrets from old namespace (https://github.com/easyparkgroup/kube-secrets)
-
-- [ ] Remove developer permissions from old/new namespace if no longer needed (https://github.com/easyparkgroup/infra-eks-rbac)
+- [ ] **PR:** Remove developer permissions from old/new namespace if no longer needed — open PR in infra-eks-rbac (https://github.com/easyparkgroup/infra-eks-rbac), get approvals, merge
 
 ---
 
