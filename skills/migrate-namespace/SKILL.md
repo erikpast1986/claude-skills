@@ -1,6 +1,6 @@
 ---
 name: migrate-namespace
-version: 1.3.0
+version: 1.4.0
 description: |
   Interactive guided workflow for moving a Helm-managed Kubernetes service between
   namespaces. Walks through all phases: preparations, temporary ingress setup, new
@@ -98,10 +98,15 @@ Verify and guide through:
 # Verify kubectl access
 kubectl config get-contexts
 kubectl --context <context_name> get namespaces
+
+# Verify Helm v3.x is available
+helm version --short
+# Must be v3.x or higher
 ```
 
 Checklist:
 - [ ] kubectl installed and context available
+- [ ] Helm v3.x installed
 - [ ] **PR:** Add developer permissions to clusters — open PR in infra-eks-rbac (https://github.com/easyparkgroup/infra-eks-rbac/blob/main/values.yaml), get approvals, merge
 - [ ] **PR:** Add K8S namespace permissions in `team-<name>.yaml` in infra-teleport under `kubernetes_groups:` (https://github.com/easyparkgroup/infra-teleport/tree/main/user-roles), get approvals, merge
 
@@ -125,18 +130,32 @@ Checklist:
   ```
 - [ ] **PR:** Grant repo deploy access to new namespace — open PR in github-k8s-access (https://github.com/easyparkgroup/github-k8s-access) with **old namespace set as default**, get approvals, merge
 - [ ] Helm values file copied (create a copy of the env values file being migrated — this will be part of the service repo PR in Phase 4)
-- [ ] Sealed secrets resealed for new namespace
+- [ ] Sealed secrets resealed for new namespace:
+  ```bash
+  # For each sealed secret in the service repo, reseal targeting the new namespace:
+  kubeseal --scope namespace-wide \
+    --namespace <new_namespace> \
+    < secret-plain.yaml > secret-sealed.yaml
+  # Commit the updated sealed secret files as part of the service repo PR in Phase 4
+  ```
 
 ### If app has Aurora database — Copy Aurora Secrets & ConfigMaps
 
 Guide the user to find `<aurora_secConfMap_name>` in `deployment.yaml` under `configMapRef` (names always start with `db-`).
 
 ```bash
-kubectl --context <context_name> --namespace <old_namespace> get Secret <aurora_secConfMap_name> --output=yaml > secrets.yaml
-kubectl --context <context_name> --namespace <old_namespace> get ConfigMap <aurora_secConfMap_name> --output=yaml > configmap.yaml
+kubectl --context <context_name> --namespace <old_namespace> \
+  get Secret <aurora_secConfMap_name> \
+  -o json | jq 'del(.metadata | keys[] | select(. != "name")) | del(.status)' \
+  > secrets.yaml
+
+kubectl --context <context_name> --namespace <old_namespace> \
+  get ConfigMap <aurora_secConfMap_name> \
+  -o json | jq 'del(.metadata | keys[] | select(. != "name")) | del(.status)' \
+  > configmap.yaml
 ```
 
-Instruct user to edit both files: **remove everything under `metadata` except `name`**.
+Verify both files contain only `metadata.name` before applying.
 
 ```bash
 kubectl --context <context_name> --namespace <new_namespace> apply -f secrets.yaml
@@ -161,7 +180,12 @@ rm secrets.yaml configmap.yaml
 
 In the new (copied) values file, modify all ingress paths to use a migration prefix:
 
-- Choose a `<migration_prefix>` that does **not** conflict with any existing app path
+- Choose a `<migration_prefix>` that does **not** conflict with any existing app path. List existing paths first:
+  ```bash
+  kubectl --context <context_name> get ingress -n <old_namespace> \
+    -o jsonpath='{range .items[*]}{range .spec.rules[*]}{range .http.paths[*]}{.path}{"\n"}{end}{end}{end}'
+  # Pick a prefix not in this list, e.g. /migration-<service_name>
+  ```
 - Keep ingress **names identical** to the original
 - If CloudFront is enabled: add `cloudFront.namespace: <old_namespace>` — do **not** disable CloudFront
 - If ingress config snippets contain URLs (e.g. `location /ping/abort { deny all; }`), add the same prefix there too
@@ -208,7 +232,17 @@ patchResources: false         # required for BOTH old and new deploy jobs
 
 Get approvals, merge PR, then deploy.
 
-Confirm both namespaces are running before proceeding.
+Confirm both namespaces are running before proceeding:
+```bash
+kubectl --context <context_name> get pods -n <new_namespace>
+# All pods must be Running/Ready
+```
+
+Validate the service responds via the temporary prefix path:
+```bash
+curl -f https://<domain>/<migration_prefix>/ping
+# Expect HTTP 200. Do not proceed until this passes.
+```
 
 ---
 
@@ -229,29 +263,31 @@ Guide through these steps (requires admin to execute on cluster):
 ```
 
 **5b. Copy and modify the crossplane resource**
-Locate the `cloudfront.aws.upbound.io/v1beta1` Distribution. Copy it and remove:
-- `metadata.creationTimestamp`
-- `metadata.generation`
-- `metadata.generateName`
-- `metadata.managedFields`
-- `metadata.resourceVersion`
-- `metadata.uid`
-- `metadata.selfLink`
-- `metadata.ownerReferences`
-- `status`
-- `spec.resourceRef`
-
-Update these values to `<new_namespace>`:
-- `metadata.labels["crossplane.io/claim-namespace"]`
-- `spec.resourceConfig.tags.namespace`
+Locate the `cloudfront.aws.upbound.io/v1beta1` Distribution and export it:
+```bash
+kubectl get distribution.cloudfront.aws.upbound.io \
+  -n <old_namespace> -o json \
+  | jq 'del(.metadata.creationTimestamp, .metadata.generation, .metadata.generateName,
+             .metadata.managedFields, .metadata.resourceVersion, .metadata.uid,
+             .metadata.selfLink, .metadata.ownerReferences, .status, .spec.resourceRef)
+        | .metadata.labels["crossplane.io/claim-namespace"] = "<new_namespace>"
+        | .spec.resourceConfig.tags.namespace = "<new_namespace>"' \
+  > cf-distribution.yaml
+```
 
 **5c. Copy and modify the CloudFront composite resource**
-Locate `platform.aws.easypark.net/v1alpha1` CFDistribution. Copy it and remove same metadata fields plus `status` and `spec.resourceRef`.
-
-Update these values to `<new_namespace>`:
-- `metadata.annotations["meta.helm.sh/release-namespace"]`
-- `metadata.namespace`
-- `spec.resourceConfig.tags.namespace`
+Locate `platform.aws.easypark.net/v1alpha1` CFDistribution and export it:
+```bash
+kubectl get cfdistribution.platform.aws.easypark.net \
+  -n <old_namespace> -o json \
+  | jq 'del(.metadata.creationTimestamp, .metadata.generation, .metadata.generateName,
+             .metadata.managedFields, .metadata.resourceVersion, .metadata.uid,
+             .metadata.selfLink, .metadata.ownerReferences, .status, .spec.resourceRef)
+        | .metadata.annotations["meta.helm.sh/release-namespace"] = "<new_namespace>"
+        | .metadata.namespace = "<new_namespace>"
+        | .spec.resourceConfig.tags.namespace = "<new_namespace>"' \
+  > cf-composite.yaml
+```
 
 **5d. Delete existing CFDistribution composite resource**
 > The actual AWS CloudFront distribution stays intact — no interruption to live traffic.
@@ -261,6 +297,14 @@ Update these values to `<new_namespace>`:
 **5f. Restore management policy**
 ```bash
 # Change spec.managementPolicies back to '*' on the Distribution resource
+```
+
+**5g. Validate CloudFront is healthy in new namespace**
+```bash
+# Confirm the CFDistribution composite resource is synced and ready
+kubectl get cfdistribution.platform.aws.easypark.net -n <new_namespace>
+# STATUS column must show: Synced=True, Ready=True
+# Do not proceed to Phase 6 until this passes
 ```
 
 ---
@@ -282,20 +326,35 @@ kubectl get ingress -n <new_namespace> -o yaml >> switch-ingresses.yaml
 echo "---" >> switch-ingresses.yaml
 ```
 
-**6c. Clean `switch-ingresses.yaml`** — remove from all ingress entries:
-- `metadata.uid`
-- `metadata.resourceVersion`
-- `metadata.generation`
-- `metadata.creationTimestamp`
-- `metadata.managedFields`
-- `metadata.selfLink`
-- `status`
+**6c. Clean `switch-ingresses.yaml`** — use jq to strip generated fields from both ingresses:
+```bash
+kubectl get ingress -n <old_namespace> -o json \
+  | jq '.items[] | del(.metadata.uid, .metadata.resourceVersion, .metadata.generation,
+                        .metadata.creationTimestamp, .metadata.managedFields,
+                        .metadata.selfLink, .status)' > switch-ingresses.yaml
+
+kubectl get ingress -n <new_namespace> -o json \
+  | jq '.items[] | del(.metadata.uid, .metadata.resourceVersion, .metadata.generation,
+                        .metadata.creationTimestamp, .metadata.managedFields,
+                        .metadata.selfLink, .status)' >> switch-ingresses.yaml
+```
+(This replaces the manual extraction in 6b — you no longer need that step's yaml append commands.)
 
 **6d. Edit paths in `switch-ingresses.yaml` to swap traffic:**
 - Old namespace: paths become `/<migration_prefix>/(.*)`
 - New namespace: paths become `/` (remove the `/(.*))` that was added in Phase 3)
 
-**6e. Set up monitoring before applying:**
+**6e. Save a rollback copy and dry-run before applying:**
+```bash
+# Save rollback state before editing paths
+cp switch-ingresses.yaml switch-ingresses-rollback.yaml
+
+# Dry-run — review output carefully before live apply
+kubectl apply -f switch-ingresses.yaml --dry-run=client
+# Only proceed if output matches expectations (no unexpected resource changes)
+```
+
+**6f. Set up monitoring before applying:**
 
 Humio query (run as Pie Chart, Live mode, 1m interval):
 ```
@@ -314,11 +373,24 @@ export default function () {
 ```
 Run with: `docker run --rm -i grafana/k6 run - < k6-ping.js`
 
-**6f. Apply the switch:**
+**6g. Apply the switch:**
 ```bash
 # Open Humio, start ping script, then:
 kubectl apply -f switch-ingresses.yaml
 # Monitor until traffic fully transitions, then stop script
+```
+
+**VALIDATE — traffic cutover complete:**
+Watch the Humio pie chart. Transition is complete when:
+- `proxy_upstream_name` shows **100% new namespace** upstream (old namespace segment disappears)
+- k6 reports **0 errors** throughout the transition window
+
+Do not stop the k6 script or proceed until both conditions are met.
+
+**6h. Rollback (if apply fails or traffic does not transition correctly):**
+```bash
+kubectl apply -f switch-ingresses-rollback.yaml
+# This restores old namespace to / and new namespace to /<migration_prefix>/(.*)
 ```
 
 ---
@@ -334,6 +406,14 @@ kubectl apply -f switch-ingresses.yaml
   - Set `patchResources: true` for the **first deploy only** (transfers ownership of infra resources)
 
   Get approvals, merge, then deploy.
+
+  After the first deploy succeeds, verify infra resources are now owned by the new namespace:
+  ```bash
+  kubectl get managed -n <new_namespace>
+  # Confirm resources list the new namespace in their labels
+  ```
+
+  Then immediately remove `patchResources: true` (or set back to `false`) and deploy again to restore stable state. This prevents accidental re-patching on future deployments.
 
 ### If app has Aurora database — Reconfigure Aurora namespace
 
@@ -352,7 +432,13 @@ kubectl apply -f switch-ingresses.yaml
   helm uninstall <old_release_name> -n <old_namespace>
   ```
 
-- [ ] **PR:** Remove developer permissions from old/new namespace if no longer needed — open PR in infra-eks-rbac (https://github.com/easyparkgroup/infra-eks-rbac), get approvals, merge
+- [ ] Verify no old resources remain:
+  ```bash
+  kubectl get all -n <old_namespace>
+  # Output should show no resources belonging to <service_name>
+  ```
+
+- [ ] **PR:** Remove developer namespace permissions — open PR in infra-teleport (https://github.com/easyparkgroup/infra-teleport/tree/main/user-roles), removing `<old_namespace>` from `kubernetes_groups:` in `team-<name>.yaml`, get approvals, merge
 
 ---
 
