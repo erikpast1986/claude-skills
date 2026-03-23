@@ -1,6 +1,6 @@
 ---
 name: migrate-namespace
-version: 1.4.0
+version: 1.5.0
 description: |
   Interactive guided workflow for moving a Helm-managed Kubernetes service between
   namespaces. Walks through all phases: preparations, temporary ingress setup, new
@@ -25,9 +25,100 @@ You are guiding the user through migrating a Helm-managed Kubernetes service to 
 
 ---
 
-## Step 0 — Collect required information
+## Invocation Modes
 
-Ask each question **one at a time**. Wait for the user's answer before asking the next. Do not proceed to Phase 1 until all questions are answered.
+This skill supports three ways to invoke it:
+
+- `/migrate-namespace` — Start a new migration, or resume an in-progress one
+- `/migrate-namespace phase-N` — Jump directly to a specific phase (e.g. `phase-4`, `phase-1b`)
+- `/migrate-namespace list` — Show all in-progress migrations and their current phase
+
+Handle each mode as described in **Step 0** below.
+
+---
+
+## State Management
+
+Migration state is persisted to:
+```
+~/.gstack/migrate-namespace/{context}-{service}-{old-ns}-to-{new-ns}.json
+```
+
+State file schema:
+```json
+{
+  "context": "",
+  "old_namespace": "",
+  "new_namespace": "",
+  "service_name": "",
+  "helm_release": "",
+  "cloudfront": false,
+  "iam_role": false,
+  "aurora": false,
+  "migration_prefix": "",
+  "phases_complete": [],
+  "created_at": "",
+  "updated_at": ""
+}
+```
+
+`phases_complete` is an array of completed phase labels: `["1", "1b", "2", "3", "4", "5", "6", "7"]`.
+
+**Save state** after Step 0 confirmation and after each phase completes. **Load state** at the start of each phase when jumping in directly.
+
+Helper commands:
+```bash
+# Save state
+mkdir -p ~/.gstack/migrate-namespace
+echo '<json>' > ~/.gstack/migrate-namespace/<filename>.json
+
+# Load state
+cat ~/.gstack/migrate-namespace/<filename>.json
+
+# List all migrations
+ls -lt ~/.gstack/migrate-namespace/*.json 2>/dev/null && \
+  for f in ~/.gstack/migrate-namespace/*.json; do
+    echo "--- $f"
+    cat "$f" | python3 -c "import sys,json; d=json.load(sys.stdin); print(f\"  {d['service_name']}: {d['old_namespace']} → {d['new_namespace']} | done: {d['phases_complete']}\")"
+  done
+```
+
+---
+
+## Step 0 — Startup & State
+
+### If invoked as `/migrate-namespace list`
+
+Run the list command above. Show each migration with its service name, namespaces, and completed phases. Done — do not proceed further.
+
+### If invoked as `/migrate-namespace phase-N`
+
+1. Run the list command above to find existing state files.
+2. If multiple state files exist, ask the user which migration to use (show service names and namespaces).
+3. If exactly one state file exists, load it automatically and confirm: "Loaded migration: `{service}` (`{old_ns}` → `{new_ns}`). Jumping to Phase N."
+4. If no state files exist, tell the user: "No saved migration found. Run `/migrate-namespace` to start one first." Stop.
+5. Load the state and jump to the requested phase. Skip the confirmation summary — the user already knows what they're doing.
+
+### If invoked as `/migrate-namespace` (default)
+
+Check for existing state files:
+```bash
+ls ~/.gstack/migrate-namespace/*.json 2>/dev/null | wc -l
+```
+
+**If in-progress migrations exist:** List them (service name, namespaces, phases complete) and ask:
+- "Resume one of the above migrations"
+- "Start a new migration"
+
+If resuming: load the chosen state file, show the summary, and continue from the **first incomplete phase**.
+
+**If no migrations exist:** Proceed to collect required information below.
+
+---
+
+### Collect required information (new migrations only)
+
+Ask each question **one at a time**. Wait for the user's answer before asking the next.
 
 1. "What is your Kubernetes context name? (run `kubectl config get-contexts` if unsure)"
 2. "What is the **current (old) namespace** the service is running in?"
@@ -38,7 +129,7 @@ Ask each question **one at a time**. Wait for the user's answer before asking th
 7. "Does the app have an **IAM role** defined in its values file? (yes/no)"
 8. "Does the app have an **Aurora database**? (yes/no)"
 
-Once all answers are collected, show a summary and ask the user to confirm before proceeding:
+Once all answers are collected, show a summary and ask the user to confirm:
 
 ```
 Summary:
@@ -54,9 +145,13 @@ Summary:
 
 **"Does this look correct? (yes/no)"** — do not proceed until confirmed.
 
+**On confirmation:** save state to `~/.gstack/migrate-namespace/{context}-{service}-{old-ns}-to-{new-ns}.json` with `phases_complete: []` and `created_at` set to now.
+
 ---
 
 ## Phase 1 — Environment & Account Verification
+
+**Load state** if jumping in directly (run: `cat ~/.gstack/migrate-namespace/<file>.json`).
 
 Before doing anything, confirm the exact environment and AWS account this migration is being performed against. Run the following and show the output to the user for explicit confirmation:
 
@@ -88,9 +183,13 @@ Environment summary:
 
 **Ask the user to confirm this is correct before proceeding.** Do not continue until confirmed.
 
+**On completion:** add `"1"` to `phases_complete` in the state file and update `updated_at`.
+
 ---
 
 ## Phase 1b — Prerequisites & Permissions
+
+**Load state** if jumping in directly.
 
 Verify and guide through:
 
@@ -110,9 +209,13 @@ Checklist:
 - [ ] **PR:** Add developer permissions to clusters — open PR in infra-eks-rbac (https://github.com/easyparkgroup/infra-eks-rbac/blob/main/values.yaml), get approvals, merge
 - [ ] **PR:** Add K8S namespace permissions in `team-<name>.yaml` in infra-teleport under `kubernetes_groups:` (https://github.com/easyparkgroup/infra-teleport/tree/main/user-roles), get approvals, merge
 
+**On completion:** add `"1b"` to `phases_complete` in the state file and update `updated_at`.
+
 ---
 
 ## Phase 2 — Preparations
+
+**Load state** if jumping in directly.
 
 ### Check if target namespace already exists
 
@@ -174,9 +277,13 @@ rm secrets.yaml configmap.yaml
 
 - **PR:** In the service repo, add the new namespace service account access to the **old** values file — open PR, get approvals, merge, then deploy
 
+**On completion:** add `"2"` to `phases_complete` in the state file and update `updated_at`.
+
 ---
 
 ## Phase 3 — Configure temporary ingresses in new values file
+
+**Load state** if jumping in directly.
 
 In the new (copied) values file, modify all ingress paths to use a migration prefix:
 
@@ -214,9 +321,13 @@ After this phase: old namespace serves `<domain>/ping`, new namespace will serve
 
 These values file changes are part of the Phase 4 PR.
 
+**On completion:** save the chosen `migration_prefix` into the state file, add `"3"` to `phases_complete`, and update `updated_at`.
+
 ---
 
 ## Phase 4 — Deploy to new namespace
+
+**Load state** if jumping in directly.
 
 **PR:** In the service repo, open a PR that includes:
 - The new copied values file with temporary ingress configuration (from Phase 3)
@@ -244,9 +355,13 @@ curl -f https://<domain>/<migration_prefix>/ping
 # Expect HTTP 200. Do not proceed until this passes.
 ```
 
+**On completion:** add `"4"` to `phases_complete` in the state file and update `updated_at`.
+
 ---
 
 ## Phase 5 — Move infra resources to new namespace
+
+**Load state** if jumping in directly.
 
 ### If CloudFront is NOT enabled
 For non-CloudFront infra resources (S3, IAM Roles, etc.): update the `meta.helm.sh/release-namespace` label to reference the new namespace.
@@ -307,9 +422,13 @@ kubectl get cfdistribution.platform.aws.easypark.net -n <new_namespace>
 # Do not proceed to Phase 6 until this passes
 ```
 
+**On completion:** add `"5"` to `phases_complete` in the state file and update `updated_at`.
+
 ---
 
 ## Phase 6 — Switch ingresses
+
+**Load state** if jumping in directly.
 
 > This may cause a few seconds of downtime. Prepare monitoring before applying.
 
@@ -318,15 +437,7 @@ kubectl get cfdistribution.platform.aws.easypark.net -n <new_namespace>
 kubectl annotate ingress <ingress_name> -n <new_namespace> nginx.ingress.kubernetes.io/rewrite-target-
 ```
 
-**6b. Extract ingress manifests from both namespaces:**
-```bash
-kubectl get ingress -n <old_namespace> -o yaml >> switch-ingresses.yaml
-echo "---" >> switch-ingresses.yaml
-kubectl get ingress -n <new_namespace> -o yaml >> switch-ingresses.yaml
-echo "---" >> switch-ingresses.yaml
-```
-
-**6c. Clean `switch-ingresses.yaml`** — use jq to strip generated fields from both ingresses:
+**6b. Extract and clean ingress manifests from both namespaces:**
 ```bash
 kubectl get ingress -n <old_namespace> -o json \
   | jq '.items[] | del(.metadata.uid, .metadata.resourceVersion, .metadata.generation,
@@ -338,30 +449,26 @@ kubectl get ingress -n <new_namespace> -o json \
                         .metadata.creationTimestamp, .metadata.managedFields,
                         .metadata.selfLink, .status)' >> switch-ingresses.yaml
 ```
-(This replaces the manual extraction in 6b — you no longer need that step's yaml append commands.)
 
-**6d. Edit paths in `switch-ingresses.yaml` to swap traffic:**
+**6c. Edit paths in `switch-ingresses.yaml` to swap traffic:**
 - Old namespace: paths become `/<migration_prefix>/(.*)`
-- New namespace: paths become `/` (remove the `/(.*))` that was added in Phase 3)
+- New namespace: paths become `/` (remove the prefix added in Phase 3)
 
-**6e. Save a rollback copy and dry-run before applying:**
+**6d. Save a rollback copy and dry-run before applying:**
 ```bash
-# Save rollback state before editing paths
 cp switch-ingresses.yaml switch-ingresses-rollback.yaml
-
-# Dry-run — review output carefully before live apply
 kubectl apply -f switch-ingresses.yaml --dry-run=client
 # Only proceed if output matches expectations (no unexpected resource changes)
 ```
 
-**6f. Set up monitoring before applying:**
+**6e. Set up monitoring before applying:**
 
 Humio query (run as Pie Chart, Live mode, 1m interval):
 ```
 | "request_url" = "/ping?op=switch" | groupBy(["proxy_upstream_name"])
 ```
 
-Optional k6 ping script to monitor transition (`k6-ping.js`):
+Optional k6 ping script (`k6-ping.js`):
 ```javascript
 import http from 'k6/http';
 import { sleep } from 'k6';
@@ -373,29 +480,30 @@ export default function () {
 ```
 Run with: `docker run --rm -i grafana/k6 run - < k6-ping.js`
 
-**6g. Apply the switch:**
+**6f. Apply the switch:**
 ```bash
-# Open Humio, start ping script, then:
 kubectl apply -f switch-ingresses.yaml
-# Monitor until traffic fully transitions, then stop script
 ```
 
 **VALIDATE — traffic cutover complete:**
 Watch the Humio pie chart. Transition is complete when:
-- `proxy_upstream_name` shows **100% new namespace** upstream (old namespace segment disappears)
+- `proxy_upstream_name` shows **100% new namespace** upstream
 - k6 reports **0 errors** throughout the transition window
 
 Do not stop the k6 script or proceed until both conditions are met.
 
-**6h. Rollback (if apply fails or traffic does not transition correctly):**
+**6g. Rollback (if apply fails or traffic does not transition correctly):**
 ```bash
 kubectl apply -f switch-ingresses-rollback.yaml
-# This restores old namespace to / and new namespace to /<migration_prefix>/(.*)
 ```
+
+**On completion:** add `"6"` to `phases_complete` in the state file and update `updated_at`.
 
 ---
 
 ## Phase 7 — Finish & cleanup
+
+**Load state** if jumping in directly.
 
 - [ ] **PR:** Update github-k8s-access — set `<new_namespace>` as **default** for the migrated cluster, get approvals, merge
 
@@ -413,7 +521,7 @@ kubectl apply -f switch-ingresses-rollback.yaml
   # Confirm resources list the new namespace in their labels
   ```
 
-  Then immediately remove `patchResources: true` (or set back to `false`) and deploy again to restore stable state. This prevents accidental re-patching on future deployments.
+  Then immediately remove `patchResources: true` (or set back to `false`) and deploy again to restore stable state.
 
 ### If app has Aurora database — Reconfigure Aurora namespace
 
@@ -439,6 +547,11 @@ kubectl apply -f switch-ingresses-rollback.yaml
   ```
 
 - [ ] **PR:** Remove developer namespace permissions — open PR in infra-teleport (https://github.com/easyparkgroup/infra-teleport/tree/main/user-roles), removing `<old_namespace>` from `kubernetes_groups:` in `team-<name>.yaml`, get approvals, merge
+
+**On completion:** add `"7"` to `phases_complete` in the state file and update `updated_at`. Then delete the state file:
+```bash
+rm ~/.gstack/migrate-namespace/<state-file>.json
+```
 
 ---
 
