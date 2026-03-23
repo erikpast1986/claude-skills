@@ -1,6 +1,6 @@
 ---
 name: migrate-namespace
-version: 1.1.0
+version: 1.2.0
 description: |
   Interactive guided workflow for moving a Helm-managed Kubernetes service between
   namespaces. Walks through all phases: preparations, temporary ingress setup, new
@@ -61,8 +61,20 @@ Checklist:
 
 ## Phase 2 — Preparations
 
+### Check if target namespace already exists
+
+```bash
+kubectl --context <context_name> get namespace <new_namespace>
+```
+
+- **`Active`** — namespace already exists, skip the creation step below
+- **`NotFound`** — namespace does not exist, follow the creation step below
+
 Checklist:
-- [ ] **PR:** Create new namespace — open PR in infra-k8s-namespaces (https://github.com/easyparkgroup/infra-k8s-namespaces — README explains how), get approvals, merge
+- [ ] **PR (if namespace does not exist):** Create new namespace — open PR in infra-k8s-namespaces (https://github.com/easyparkgroup/infra-k8s-namespaces — README explains how), get approvals, merge. Then verify:
+  ```bash
+  kubectl --context <context_name> get namespace <new_namespace>
+  ```
 - [ ] **PR:** Grant repo deploy access to new namespace — open PR in github-k8s-access (https://github.com/easyparkgroup/github-k8s-access) with **old namespace set as default**, get approvals, merge
 - [ ] Helm values file copied (create a copy of the env values file being migrated — this will be part of the service repo PR in Phase 4)
 - [ ] Sealed secrets resealed for new namespace
