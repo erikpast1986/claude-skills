@@ -1,6 +1,6 @@
 ---
 name: migrate-namespace
-version: 1.2.0
+version: 1.3.0
 description: |
   Interactive guided workflow for moving a Helm-managed Kubernetes service between
   namespaces. Walks through all phases: preparations, temporary ingress setup, new
@@ -27,18 +27,32 @@ You are guiding the user through migrating a Helm-managed Kubernetes service to 
 
 ## Step 0 — Collect required information
 
-Before starting, ask the user for all values needed throughout the workflow. Ask for them all at once:
+Ask each question **one at a time**. Wait for the user's answer before asking the next. Do not proceed to Phase 1 until all questions are answered.
 
-- `<context_name>` — Kubernetes context (find with `kubectl config get-contexts`)
-- `<old_namespace>` — current namespace
-- `<new_namespace>` — target namespace
-- `<service_name>` — the service being migrated
-- `<old_release_name>` — helm release name in old namespace
-- Does the app have **CloudFront** enabled? (yes/no)
-- Does the app have an **IAM role** defined in its values file? (yes/no)
-- Does the app have an **Aurora database**? (yes/no)
+1. "What is your Kubernetes context name? (run `kubectl config get-contexts` if unsure)"
+2. "What is the **current (old) namespace** the service is running in?"
+3. "What is the **target (new) namespace** you are migrating to?"
+4. "What is the **service name** being migrated?"
+5. "What is the **Helm release name** in the old namespace?"
+6. "Does the app have **CloudFront** enabled? (yes/no)"
+7. "Does the app have an **IAM role** defined in its values file? (yes/no)"
+8. "Does the app have an **Aurora database**? (yes/no)"
 
-Once you have these, proceed phase by phase. Show each phase as a checklist and mark items as the user completes them.
+Once all answers are collected, show a summary and ask the user to confirm before proceeding:
+
+```
+Summary:
+  Kubernetes context : <context_name>
+  Old namespace      : <old_namespace>
+  New namespace      : <new_namespace>
+  Service            : <service_name>
+  Helm release       : <old_release_name>
+  CloudFront         : <yes/no>
+  IAM role           : <yes/no>
+  Aurora database    : <yes/no>
+```
+
+**"Does this look correct? (yes/no)"** — do not proceed until confirmed.
 
 ---
 
