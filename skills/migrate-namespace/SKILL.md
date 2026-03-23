@@ -1,6 +1,6 @@
 ---
 name: migrate-namespace
-version: 1.2.0
+version: 1.3.0
 description: |
   Interactive guided workflow for moving a Helm-managed Kubernetes service between
   namespaces. Walks through all phases: preparations, temporary ingress setup, new
@@ -42,7 +42,41 @@ Once you have these, proceed phase by phase. Show each phase as a checklist and 
 
 ---
 
-## Phase 1 — Prerequisites & Permissions
+## Phase 1 — Environment & Account Verification
+
+Before doing anything, confirm the exact environment and AWS account this migration is being performed against. Run the following and show the output to the user for explicit confirmation:
+
+```bash
+# Active kubectl context and cluster info
+kubectl config current-context
+kubectl config get-contexts <context_name>
+
+# AWS account and identity
+aws sts get-caller-identity
+
+# AWS region
+aws configure get region
+```
+
+Present a summary to the user in this format:
+```
+Environment summary:
+  Kubernetes context : <context_name>
+  Cluster            : <cluster from context>
+  AWS account ID     : <from sts get-caller-identity>
+  AWS account alias  : <from sts get-caller-identity>
+  IAM role/user      : <from sts get-caller-identity>
+  AWS region         : <region>
+  Migrating          : <service_name>
+  From namespace     : <old_namespace>
+  To namespace       : <new_namespace>
+```
+
+**Ask the user to confirm this is correct before proceeding.** Do not continue until confirmed.
+
+---
+
+## Phase 1b — Prerequisites & Permissions
 
 Verify and guide through:
 
