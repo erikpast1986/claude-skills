@@ -1,6 +1,6 @@
 ---
 name: migrate-namespace
-version: 1.5.0
+version: 1.6.0
 description: |
   Interactive guided workflow for moving a Helm-managed Kubernetes service between
   namespaces. Walks through all phases: preparations, temporary ingress setup, new
@@ -118,16 +118,49 @@ If resuming: load the chosen state file, show the summary, and continue from the
 
 ### Collect required information (new migrations only)
 
-Ask each question **one at a time**. Wait for the user's answer before asking the next.
+**Run auto-detection first** before asking any questions. This reduces the number of things the user needs to type:
 
-1. "What is your Kubernetes context name? (run `kubectl config get-contexts` if unsure)"
-2. "What is the **current (old) namespace** the service is running in?"
-3. "What is the **target (new) namespace** you are migrating to?"
-4. "What is the **service name** being migrated?"
-5. "What is the **Helm release name** in the old namespace?"
-6. "Does the app have **CloudFront** enabled? (yes/no)"
-7. "Does the app have an **IAM role** defined in its values file? (yes/no)"
-8. "Does the app have an **Aurora database**? (yes/no)"
+```bash
+# 1. List available kubectl contexts
+kubectl config get-contexts --output=name 2>/dev/null
+
+# 2. Identify current context
+kubectl config current-context 2>/dev/null
+```
+
+**Context:** Show the user the available contexts and the current one. If there is only one context, use it automatically. Otherwise, ask the user to confirm or pick from the list (do not ask for free text — show options).
+
+Once the context is chosen, ask for the **old namespace** (free text — required). Then run auto-detection for the remaining fields:
+
+```bash
+# 3. List deployments in old namespace
+kubectl --context <context_name> get deployments -n <old_namespace> --no-headers -o custom-columns="NAME:.metadata.name" 2>/dev/null
+
+# 4. Find Helm release name from Helm secrets
+kubectl --context <context_name> get secret -n <old_namespace> -l owner=helm \
+  -o jsonpath='{range .items[*]}{.metadata.labels.name}{"\n"}{end}' 2>/dev/null \
+  | grep -v '\-infra$' | sort -u
+
+# 5. Check for IAM role on service accounts
+kubectl --context <context_name> get serviceaccount -n <old_namespace> \
+  -o jsonpath='{range .items[*]}{.metadata.name}{": "}{.metadata.annotations.eks\.amazonaws\.com/role-arn}{"\n"}{end}' 2>/dev/null \
+  | grep -v ': $'
+
+# 6. Count sealed secrets
+kubectl --context <context_name> get sealedsecrets -n <old_namespace> --no-headers 2>/dev/null | wc -l
+
+# 7. Count opaque secrets (kube-secrets candidates)
+kubectl --context <context_name> get secrets -n <old_namespace> --field-selector type=Opaque --no-headers 2>/dev/null | wc -l
+```
+
+From the auto-detection results:
+- **Service name**: if one deployment found, use it automatically; if multiple, ask the user to pick
+- **Helm release name**: if one release found (excluding `-infra` suffix), use it automatically; if multiple, ask the user to pick
+- **IAM role**: if no service accounts have a role annotation → answer is `no` automatically
+- **Sealed secrets**: if count is 0 → no resealing needed (note this for Phase 2)
+- **kube-secrets**: if count is 0 → no secrets to copy (note this for Phase 2)
+
+Only ask questions that could not be auto-answered. If everything was detected, skip straight to confirming the **target (new) namespace**, **CloudFront** (yes/no), and **Aurora** (yes/no) — these cannot be reliably inferred.
 
 Once all answers are collected, show a summary and ask the user to confirm:
 
@@ -153,33 +186,39 @@ Summary:
 
 **Load state** if jumping in directly (run: `cat ~/.gstack/migrate-namespace/<file>.json`).
 
-Before doing anything, confirm the exact environment and AWS account this migration is being performed against. Run the following and show the output to the user for explicit confirmation:
+Before doing anything, confirm the exact environment and identity. Run kubectl context info first, then try AWS — fall back to Teleport if AWS credentials are unavailable:
 
 ```bash
 # Active kubectl context and cluster info
 kubectl config current-context
 kubectl config get-contexts <context_name>
-
-# AWS account and identity
-aws sts get-caller-identity
-
-# AWS region
-aws configure get region
 ```
 
-Present a summary to the user in this format:
+Then attempt AWS identity:
+```bash
+aws sts get-caller-identity 2>/dev/null && aws configure get region 2>/dev/null
+```
+
+If AWS credentials are unavailable (exit code non-zero or `NoCredentials` error), fall back to Teleport:
+```bash
+tsh status 2>/dev/null
+```
+
+Present a summary using whichever source succeeded:
+
 ```
 Environment summary:
   Kubernetes context : <context_name>
   Cluster            : <cluster from context>
-  AWS account ID     : <from sts get-caller-identity>
-  AWS account alias  : <from sts get-caller-identity>
-  IAM role/user      : <from sts get-caller-identity>
-  AWS region         : <region>
+  Identity           : <AWS: account ID + IAM role/user> OR <Teleport: logged in as + roles>
+  AWS region         : <region, if available>
+  Session valid until: <Teleport expiry, if Teleport was used>
   Migrating          : <service_name>
   From namespace     : <old_namespace>
   To namespace       : <new_namespace>
 ```
+
+If neither AWS nor Teleport credentials are available, warn the user: "Could not verify cloud identity — ensure you are logged in via `aws sso login` or `tsh login` before proceeding."
 
 **Ask the user to confirm this is correct before proceeding.** Do not continue until confirmed.
 
@@ -191,23 +230,40 @@ Environment summary:
 
 **Load state** if jumping in directly.
 
-Verify and guide through:
+Verify tooling and check whether permission PRs are actually needed:
 
 ```bash
 # Verify kubectl access
 kubectl config get-contexts
 kubectl --context <context_name> get namespaces
 
-# Verify Helm v3.x is available
-helm version --short
-# Must be v3.x or higher
+# Verify Helm v3.x (optional — deploys often go via GHA, not local Helm)
+helm version --short 2>/dev/null || echo "Helm not installed locally (may not be needed)"
 ```
 
-Checklist:
-- [ ] kubectl installed and context available
-- [ ] Helm v3.x installed
-- [ ] **PR:** Add developer permissions to clusters — open PR in infra-eks-rbac (https://github.com/easyparkgroup/infra-eks-rbac/blob/main/values.yaml), get approvals, merge
-- [ ] **PR:** Add K8S namespace permissions in `team-<name>.yaml` in infra-teleport under `kubernetes_groups:` (https://github.com/easyparkgroup/infra-teleport/tree/main/user-roles), get approvals, merge
+**Check if infra-teleport PR is needed:**
+```bash
+# Clone infra-teleport and check if the cluster role uses wildcard namespace access
+gh repo clone easyparkgroup/infra-teleport /tmp/infra-teleport --quiet 2>/dev/null || \
+  git -C /tmp/infra-teleport pull --quiet 2>/dev/null
+grep -r "namespace:" /tmp/infra-teleport/user-roles/ | grep -E "'\\*'|\"\\*\""
+```
+
+If the role grants `namespace: '*'` for the target cluster, the new namespace is **already covered** — no infra-teleport PR needed. Note this and skip.
+
+**Check if infra-eks-rbac PR is needed:**
+```bash
+gh repo clone easyparkgroup/infra-eks-rbac /tmp/infra-eks-rbac --quiet 2>/dev/null || \
+  git -C /tmp/infra-eks-rbac pull --quiet 2>/dev/null
+grep -r "<old_namespace>" /tmp/infra-eks-rbac/ 2>/dev/null
+```
+
+If no entry exists for the old namespace, it means the cluster uses broad RBAC (not per-namespace) — no infra-eks-rbac PR needed. Note this and skip.
+
+Checklist (only show items that are actually needed):
+- [x/skip] kubectl installed and context available
+- [x/skip] infra-teleport PR — **auto-checked above**
+- [x/skip] infra-eks-rbac PR — **auto-checked above**
 
 **On completion:** add `"1b"` to `phases_complete` in the state file and update `updated_at`.
 
@@ -217,30 +273,47 @@ Checklist:
 
 **Load state** if jumping in directly.
 
-### Check if target namespace already exists
+Run all preparation checks automatically in parallel and report status — only prompt for action where something is missing.
 
 ```bash
-kubectl --context <context_name> get namespace <new_namespace>
+# 1. Namespace existence
+kubectl --context <context_name> get namespace <new_namespace> 2>/dev/null && echo "NS_EXISTS=yes" || echo "NS_EXISTS=no"
+
+# 2. github-k8s-access: check if new namespace already has deploy access
+gh repo clone easyparkgroup/github-k8s-access /tmp/github-k8s-access --quiet 2>/dev/null || \
+  git -C /tmp/github-k8s-access pull --quiet 2>/dev/null
+grep -n "<new_namespace>" /tmp/github-k8s-access/access.yaml && echo "GKA_NEW=yes" || echo "GKA_NEW=no"
+grep -n "<old_namespace>.*default.*true\|default.*true.*<old_namespace>" /tmp/github-k8s-access/access.yaml && echo "GKA_OLD_DEFAULT=yes" || echo "GKA_OLD_DEFAULT=no"
+
+# 3. Sealed secrets count (already detected in Step 0, re-confirm)
+kubectl --context <context_name> get sealedsecrets -n <old_namespace> --no-headers 2>/dev/null | wc -l
+
+# 4. Opaque secrets count (already detected in Step 0, re-confirm)
+kubectl --context <context_name> get secrets -n <old_namespace> --field-selector type=Opaque --no-headers 2>/dev/null | wc -l
 ```
 
-- **`Active`** — namespace already exists, skip the creation step below
-- **`NotFound`** — namespace does not exist, follow the creation step below
+Present a status summary — not a checklist for the user to manually complete:
 
-Checklist:
-- [ ] **PR (if namespace does not exist):** Create new namespace — open PR in infra-k8s-namespaces (https://github.com/easyparkgroup/infra-k8s-namespaces — README explains how), get approvals, merge. Then verify:
+```
+Phase 2 pre-flight:
+  Namespace hackathon-ai-test1     : ✓ Active (already exists)
+  github-k8s-access new namespace  : ✓ Already added
+  github-k8s-access old = default  : ✓ Confirmed
+  Sealed secrets to reseal         : ✓ None (sealedSecrets: [])
+  kube-secrets to copy             : ✓ None
+```
+
+**Only open action items** (items marked ✗) require PRs or manual steps. For each ✗ item, provide the specific instructions:
+
+- **Namespace missing**: Open PR in infra-k8s-namespaces (https://github.com/easyparkgroup/infra-k8s-namespaces), get approvals, merge
+- **github-k8s-access missing new namespace or old not default**: Open PR in github-k8s-access (https://github.com/easyparkgroup/github-k8s-access) — add new namespace, keep old as `default: true`
+- **Sealed secrets need resealing**:
   ```bash
-  kubectl --context <context_name> get namespace <new_namespace>
-  ```
-- [ ] **PR:** Grant repo deploy access to new namespace — open PR in github-k8s-access (https://github.com/easyparkgroup/github-k8s-access) with **old namespace set as default**, get approvals, merge
-- [ ] Helm values file copied (create a copy of the env values file being migrated — this will be part of the service repo PR in Phase 4)
-- [ ] Sealed secrets resealed for new namespace:
-  ```bash
-  # For each sealed secret in the service repo, reseal targeting the new namespace:
   kubeseal --scope namespace-wide \
     --namespace <new_namespace> \
     < secret-plain.yaml > secret-sealed.yaml
-  # Commit the updated sealed secret files as part of the service repo PR in Phase 4
   ```
+- **kube-secrets need copying**: Open PR in kube-secrets repo (https://github.com/easyparkgroup/kube-secrets)
 
 ### If app has Aurora database — Copy Aurora Secrets & ConfigMaps
 
